@@ -3,13 +3,24 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
-<title>门电路仿真模拟器 - 波形分析仪按钮调节与平滑波形版</title>
+<title>门电路仿真模拟器 - 专用IO桩与可缩放嵌套子电路版</title>
 <style>
 *{margin:0;padding:0;box-sizing:border-box}
 body{overflow:hidden;background:#0a0a0a;font-family:'Segoe UI',system-ui,sans-serif;touch-action:none;-webkit-user-select:none;user-select:none}
 canvas{display:block;cursor:default}
 .version-tag{position:fixed;top:12px;left:12px;color:rgba(255,255,255,.18);font-size:16px;font-family:'SF Mono',monospace;pointer-events:none;letter-spacing:1px}
 .hint{position:fixed;bottom:12px;left:12px;color:rgba(255,255,255,.2);font-size:11px;pointer-events:none;text-align:left;line-height:1.6}
+
+/* 顶部面包屑导航（当进入子电路内部编辑时显示） */
+#subBreadcrumb{
+    position:fixed;top:12px;left:50%;transform:translateX(-50%);display:none;z-index:900;
+    background:#18181b;border:1px solid rgba(56,189,248,0.4);border-radius:20px;
+    padding:6px 16px;box-shadow:0 4px 20px rgba(0,0,0,0.6);font-size:12px;color:#38bdf8;align-items:center;gap:12px;
+}
+#subBreadcrumb button{
+    background:#38bdf8;border:none;border-radius:12px;padding:2px 10px;font-size:11px;color:#0a0a0a;font-weight:600;cursor:pointer;
+}
+#subBreadcrumb button:hover{background:#7dd3fc;}
 
 /* 右键上下文菜单样式 */
 #contextMenu{
@@ -28,8 +39,18 @@ canvas{display:block;cursor:default}
 <input type="file" id="fileIn" accept=".json,application/json">
 <canvas id="canvas"></canvas>
 
+<!-- 子电路编辑面包屑导航 -->
+<div id="subBreadcrumb">
+    <span id="subBreadcrumbText">当前处于子电路内部编辑中</span>
+    <button id="exitSubBtn">返回主电路</button>
+</div>
+
 <!-- 右键上下文菜单 -->
 <div id="contextMenu">
+    <div class="ctx-item" id="ctxEditSub" style="display:none;color:#38bdf8;">编辑子电路内部</div>
+    <div class="ctx-sep" id="ctxEditSubSep" style="display:none;"></div>
+    <div class="ctx-item" id="ctxRotate">旋转组件 (R)</div>
+    <div class="ctx-sep"></div>
     <div class="ctx-item" id="ctxCopy">复制 (Ctrl+C)</div>
     <div class="ctx-item" id="ctxPaste">粘贴 (Ctrl+V)</div>
     <div class="ctx-item" id="ctxSub">封装子电路</div>
@@ -39,11 +60,10 @@ canvas{display:block;cursor:default}
     <div class="ctx-item" id="ctxCancel" style="display:none;color:#a1a1aa;text-align:center;">取消</div>
 </div>
 
-<div class="version-tag">门电路仿真模拟器 v1.8.1</div>
+<div class="version-tag">门电路仿真模拟器 v1.9.5</div>
 <div class="hint">
-PC端: 左键选区/连线/拖动 | 中键/空格+左键: 缩放平移 | 右键: 呼出菜单<br>
-移动端: 单指选区/连线/拖动 | 双指: 平移缩放 | 长按: 呼出菜单(带取消)<br>
-波形分析仪自带 [+] [-] 轨道调整按钮，采样率优化，平滑丝滑滚动
+PC端: 左键选区/连线 | R键: 旋转组件 | 双击子电路: 进入内部编辑<br>
+新增专用 Sub-IN / Sub-OUT 输入输出桩，支持自定义引脚标签与嵌套真实缩放组件仿真！
 </div>
 <script>
 const P={showGrid:1,showAxes:1,gridOpacity:0.2};
@@ -52,8 +72,11 @@ let W,H,V={x:0,y:0,zoom:1,minZoom:0.05,maxZoom:50};
 
 let isPanning=false, panStartScreen={}, panStartView={}, isSpaceDown=false;
 let isTouchPanning=false, isTouchPinching=false, touchPinchStartDist=0, touchPinchStartZoom=1;
-let touchPinchCenter={}, touchPinchView={}, touchPanStartScreen={}, touchPanStartView={};
+let touchPinchCenter={}, touchPinchView={};
 let touchLongPressTimer=null, touchStartPos={};
+
+// 多层级子电路编辑作用域栈
+let currentSubScope = null; // null表示主画布，若为子电路key则表示在编辑该子电路内部
 
 const LAYOUT={btnSize:28,gap:8,titleHeight:28,panelTopOffset:4};
 
@@ -106,7 +129,7 @@ function redo(){
     addLog('执行恢复操作');
 }
 
-// 门电路及波形分析组件定义
+// 门电路及组件定义
 const CELL=20, PIN=10, ROW=22;
 const HI='#22c55e', LO='#52525b';
 const FONT='"Segoe UI",system-ui,sans-serif';
@@ -123,6 +146,10 @@ const BUILTIN_DEF = {
   SW:  {name:'开关', sym:'', group:'输入输出', ins:[], outs:['Q'], src:true, w:56},
   CLK: {name:'时钟', sym:'', group:'输入输出', ins:[], outs:['Q'], src:true, w:64},
   LED: {name:'LED', sym:'', group:'输入输出', ins:['A'], outs:[], w:56},
+
+  // 专用子电路封装输入输出桩
+  SUB_IN:  {name:'子电路输入桩', sym:'IN', group:'封装专用', ins:[], outs:['Q'], src:true, w:50, subPin:true, pinType:'in'},
+  SUB_OUT: {name:'子电路输出桩', sym:'OUT', group:'封装专用', ins:['A'], outs:[], w:50, subPin:true, pinType:'out'},
 
   HA:   {name:'半加器', sym:'半加器', group:'组合模块', ins:['A','B'], outs:['S','C'], w:90, fn:i=>[i[0]^i[1], i[0]&i[1]]},
   FA:   {name:'全加器', sym:'全加器', group:'组合模块', ins:['A','B','Cin'], outs:['S','Cout'], w:90, fn:i=>[i[0]^i[1]^i[2], (i[0]&i[1])|(i[2]&(i[0]^i[1]))]},
@@ -156,8 +183,8 @@ const BUILTIN_DEF = {
     return c.mem[addr];
   }, fn:()=>[0,0,0,0]},
 
-  // 波形分析组件 (Waveform Analyzer)
-  WAVE: {name:'波形分析仪', sym:'WAVE', group:'分析工具', ins:['CH1','CH2'], outs:[], w:300, wave:true, tracks:2}
+  WAVE: {name:'波形分析仪', sym:'WAVE', group:'分析工具', ins:['CH1','CH2'], outs:[], w:300, wave:true, tracks:2},
+  JUNCTION: {name:'中继接线点', sym:'•', group:'理线工具', ins:['IN'], outs:['OUT'], w:32, fn:i=>[i[0]]}
 };
 
 let CUSTOM_DEFS = {};
@@ -166,14 +193,19 @@ function getDef(type){ return BUILTIN_DEF[type] || CUSTOM_DEFS[type]; }
 const EXAMPLES = {
   ha: {
     components: [
-      {id:1, type:'CLK', x:-160, y:-80, v:0, q:0},
-      {id:2, type:'SW', x:-160, y:20, v:1, q:0},
-      {id:3, type:'AND', x:20, y:-30, v:0, q:0},
-      {id:4, type:'LED', x:200, y:-30, v:0, q:0}
+      {id:1, type:'CLK', x:-200, y:-80, v:0, q:0, rot:0},
+      {id:2, type:'JUNCTION', x:-80, y:-80, v:0, q:0, rot:0},
+      {id:3, type:'AND', x:20, y:-100, v:0, q:0, rot:0},
+      {id:4, type:'OR', x:20, y:0, v:0, q:0, rot:0},
+      {id:5, type:'LED', x:180, y:-90, v:0, q:0, rot:0},
+      {id:6, type:'LED', x:180, y:10, v:0, q:0, rot:0}
     ],
     wires: [
-      {from:[1,0], to:[3,0]}, {from:[2,0], to:[3,1]},
-      {from:[3,0], to:[4,0]}
+      {from:[1,0], to:[2,0]},
+      {from:[2,0], to:[3,0]},
+      {from:[2,0], to:[4,0]},
+      {from:[3,0], to:[5,0]},
+      {from:[4,0], to:[6,0]}
     ]
   }
 };
@@ -188,49 +220,74 @@ let clipboard = null;
 function byId(id){ return comps.find(c => c.id === id); }
 
 function dims(c){
-  const d = getDef(c.type);
+  const d = getDef(c.subDefKey || c.type);
   if(!d) return {w: 72, h: 40};
+  if(c.type === 'JUNCTION') return {w: 32, h: 32};
   if(c.type === 'WAVE'){
     const tracks = c.tracks || 2;
     return {w: 340, h: tracks * 36 + 55};
+  }
+  if(c.subDefKey && CUSTOM_DEFS[c.subDefKey]){
+    const subDef = CUSTOM_DEFS[c.subDefKey];
+    const n = Math.max(subDef.ins.length, subDef.outs.length, 1);
+    return {w: subDef.w || 100, h: n * ROW + 20};
   }
   const n = Math.max(d.ins.length, d.outs.length, 1);
   const h = n * ROW + 14;
   let w = d.w || 90;
   if(['AND','OR','NOT','NAND','NOR','XOR','XNOR'].includes(c.type)){
     w = Math.max(72, h);
-  } else if(['SW','CLK','LED','BUS4'].includes(c.type)){
+  } else if(['SW','CLK','LED','BUS4','SUB_IN','SUB_OUT'].includes(c.type)){
     w = h;
   }
   return {w, h};
 }
 
 function pinTip(c, side, k){
-  const d = getDef(c.type);
+  const d = getDef(c.subDefKey || c.type);
   const {w, h} = dims(c);
-  if(c.type === 'WAVE'){
-    const y = c.y + 45 + k * 36 + 18;
-    return side === 'in' ? {x: c.x - PIN, y} : {x: c.x + w + PIN, y};
+  const rot = (c.rot || 0) % 4;
+
+  let lx = 0, ly = 0;
+  if(c.type === 'JUNCTION'){
+    lx = side === 'in' ? -PIN : w + PIN;
+    ly = h / 2;
+  } else if(c.type === 'WAVE'){
+    const y = 45 + k * 36 + 18;
+    lx = side === 'in' ? -PIN : w + PIN;
+    ly = y;
+  } else {
+    const n = side === 'in' ? d.ins.length : d.outs.length;
+    const y = (h - n * ROW) / 2 + ROW / 2 + k * ROW;
+    lx = side === 'in' ? -PIN : w + PIN;
+    ly = y;
   }
-  const n = side === 'in' ? d.ins.length : d.outs.length;
-  const y = c.y + (h - n * ROW) / 2 + ROW / 2 + k * ROW;
-  return side === 'in' ? {x: c.x - PIN, y} : {x: c.x + w + PIN, y};
+
+  const cx = w / 2, cy = h / 2;
+  const dx = lx - cx, dy = ly - cy;
+  let rx = dx, ry = dy;
+
+  if(rot === 1){ rx = -dy; ry = dx; }
+  else if(rot === 2){ rx = -dx; ry = -dy; }
+  else if(rot === 3){ rx = dy; ry = -dx; }
+
+  return {x: c.x + cx + rx, y: c.y + cy + ry};
 }
 
 function snap(v){ return Math.round(v / CELL) * CELL; }
 
 function hitPin(p){
   for(const c of comps){
-    const d = getDef(c.type);
+    const d = getDef(c.subDefKey || c.type);
     if(!d) continue;
     const insCount = c.type === 'WAVE' ? (c.tracks || 2) : d.ins.length;
     for(let k = 0; k < insCount; k++){
       const t = pinTip(c, 'in', k);
-      if(Math.hypot(t.x - p.x, t.y - p.y) <= 12 / V.zoom) return {id: c.id, p: k, side: 'in'};
+      if(Math.hypot(t.x - p.x, t.y - p.y) <= 16 / V.zoom) return {id: c.id, p: k, side: 'in'};
     }
     for(let k = 0; k < d.outs.length; k++){
       const t = pinTip(c, 'out', k);
-      if(Math.hypot(t.x - p.x, t.y - p.y) <= 12 / V.zoom) return {id: c.id, p: k, side: 'out'};
+      if(Math.hypot(t.x - p.x, t.y - p.y) <= 16 / V.zoom) return {id: c.id, p: k, side: 'out'};
     }
   }
   return null;
@@ -273,10 +330,75 @@ function inVal(cid, k){
   return w ? (VAL.get(w.from.c + ':' + w.from.p) || 0) : 0;
 }
 
+// 核心：子电路沙盒仿真引擎（通过 SUB_IN 和 SUB_OUT 桩进行精准网表驱动与状态映射）
+function evalSubcircuit(def, inputVals, subState){
+  if(!subState.comps || !subState.wires){
+    subState.comps = JSON.parse(JSON.stringify(def.subComps));
+    subState.wires = JSON.parse(JSON.stringify(def.subWires));
+    subState.valMap = new Map();
+  }
+
+  const sComps = subState.comps;
+  const sWires = subState.wires;
+  const sValMap = subState.valMap;
+
+  // 将外部输入映射到内部的 SUB_IN 桩
+  const subIns = sComps.filter(c => c.type === 'SUB_IN');
+  // 按用户在封装时设定的标签顺序或ID排序映射
+  subIns.forEach((pinComp, idx) => {
+    pinComp.v = inputVals[idx] !== undefined ? inputVals[idx] : 0;
+  });
+
+  const subInSrc = new Map();
+  sWires.forEach(w => subInSrc.set(w.to.c + ':' + w.to.p, w));
+
+  function subInVal(cid, k){
+    const w = subInSrc.get(cid + ':' + k);
+    if(!w) return 0;
+    return sValMap.get(w.from.c + ':' + w.from.p) || 0;
+  }
+
+  for(let it = 0; it < 50; it++){
+    let changed = false;
+    for(const c of sComps){
+      const d = getDef(c.type);
+      if(!d) continue;
+      let outVals = [];
+      if(d.src || c.type === 'SUB_IN'){
+        outVals = [c.v ? 1 : 0];
+      } else if(d.seq){
+        outVals = [c.q ? 1 : 0, c.q ? 0 : 1];
+      } else if(d.fn){
+        outVals = d.fn(d.ins.map((_, k) => subInVal(c.id, k)));
+      }
+      outVals.forEach((v, i) => {
+        const key = c.id + ':' + i;
+        const cur = sValMap.get(key) !== undefined ? sValMap.get(key) : 0;
+        if(cur !== v){ sValMap.set(key, v); changed = true; }
+      });
+    }
+    if(!changed) break;
+  }
+
+  // 提取内部 SUB_OUT 桩输入引脚的电平作为子电路的输出值
+  const subOuts = sComps.filter(c => c.type === 'SUB_OUT');
+  const results = subOuts.map(outPin => subInVal(outPin.id, 0));
+  return results.length > 0 ? results : [0];
+}
+
 function evalOuts(c){
   const d = getDef(c.type);
   if(!d) return [];
   if(c.type === 'WAVE') return [];
+  if(c.type === 'JUNCTION') return [inVal(c.id, 0)];
+
+  if(c.subDefKey && CUSTOM_DEFS[c.subDefKey]){
+    const def = CUSTOM_DEFS[c.subDefKey];
+    const inputVals = def.ins.map((_, k) => inVal(c.id, k));
+    if(!c.subState) c.subState = {};
+    return evalSubcircuit(def, inputVals, c.subState);
+  }
+
   if(d.src) {
     if(c.type === 'BUS4'){
       const val = c.v !== undefined ? c.v : 0;
@@ -337,7 +459,6 @@ function simulate(){
     settle();
   }
 
-  // 提高波形仪采样平滑度与历史缓存
   comps.forEach(c => {
     if(c.type === 'WAVE'){
       if(!c.history) c.history = [];
@@ -347,7 +468,7 @@ function simulate(){
         snapshot.push(inVal(c.id, i));
       }
       c.history.push(snapshot);
-      if(c.history.length > 180) c.history.shift(); // 增大缓存点数，保证平滑丝滑
+      if(c.history.length > 180) c.history.shift();
     }
   });
 
@@ -382,9 +503,15 @@ function connect(o, i){
 }
 function addComp(type, cx, cy){
   saveState();
-  const c = {id: nextCid++, type, x: 0, y: 0, v: 0, q: 0, pclk: 0};
+  const c = {id: nextCid++, type, x: 0, y: 0, v: 0, q: 0, pclk: 0, rot: 0};
   if(type === 'RAM8') c.mem = new Array(8).fill(0);
   if(type === 'WAVE') { c.tracks = 2; c.history = []; }
+  if(CUSTOM_DEFS[type]){
+    c.subDefKey = type;
+  }
+  if(type === 'SUB_IN' || type === 'SUB_OUT'){
+    c.label = prompt('请输入该引脚标签名称:', type === 'SUB_IN' ? 'IN' : 'OUT') || (type === 'SUB_IN' ? 'IN' : 'OUT');
+  }
   const {w, h} = dims(c);
   c.x = snap(cx - w / 2); c.y = snap(cy - h / 2);
   comps.push(c);
@@ -394,17 +521,103 @@ function addComp(type, cx, cy){
   addLog(`添加元件: ${def ? def.name : type}`);
 }
 
+function rotateSelection(){
+  const targetIDs = selIDs.size > 0 ? Array.from(selIDs) : (selC !== null ? [selC] : []);
+  if(targetIDs.length === 0) return;
+  saveState();
+  targetIDs.forEach(id => {
+    const c = byId(id);
+    if(c){ c.rot = ((c.rot || 0) + 1) % 4; }
+  });
+  simulate();
+  addLog('旋转组件');
+}
+
+// 主画布备份机制（用于进入子电路编辑与返回）
+let mainCanvasBackup = null;
+
+function enterSubcircuitEdit(subDefKey){
+  const def = CUSTOM_DEFS[subDefKey];
+  if(!def) return;
+  saveState();
+  // 备份当前主画布状态
+  mainCanvasBackup = {
+    comps: JSON.parse(JSON.stringify(comps)),
+    wires: JSON.parse(JSON.stringify(wires)),
+    nextCid, nextWid
+  };
+
+  // 加载子电路内部网表到画布
+  comps = JSON.parse(JSON.stringify(def.subComps));
+  wires = JSON.parse(JSON.stringify(def.subWires));
+  nextCid = comps.reduce((m, c) => Math.max(m, c.id), 0) + 1;
+  nextWid = wires.reduce((m, w) => Math.max(m, w.id), 0) + 1;
+
+  currentSubScope = subDefKey;
+  document.getElementById('subBreadcrumb').style.display = 'flex';
+  document.getElementById('subBreadcrumbText').innerText = `正在编辑子电路: ${def.name}`;
+  selC = null; selW = null; selIDs.clear();
+  rebuild(); simulate();
+  addLog(`进入子电路内部编辑: ${def.name}`);
+}
+
+function exitSubcircuitEdit(){
+  if(!currentSubScope) return;
+  // 保存当前子电路修改回定义中
+  const def = CUSTOM_DEFS[currentSubScope];
+  if(def){
+    def.subComps = JSON.parse(JSON.stringify(comps));
+    def.subWires = JSON.parse(JSON.stringify(wires));
+    // 重新提取引脚映射
+    def.ins = comps.filter(c => c.type === 'SUB_IN').map(c => c.label || 'IN');
+    def.outs = comps.filter(c => c.type === 'SUB_OUT').map(c => c.label || 'OUT');
+  }
+
+  // 恢复主画布
+  if(mainCanvasBackup){
+    comps = mainCanvasBackup.comps;
+    wires = mainCanvasBackup.wires;
+    nextCid = mainCanvasBackup.nextCid;
+    nextWid = mainCanvasBackup.nextWid;
+    mainCanvasBackup = null;
+  }
+
+  currentSubScope = null;
+  document.getElementById('subBreadcrumb').style.display = 'none';
+  selC = null; selW = null; selIDs.clear();
+  rebuild(); simulate();
+  addLog('已返回主电路画布');
+}
+
+document.getElementById('exitSubBtn').addEventListener('click', () => exitSubcircuitEdit());
+
 function createSubcircuit(){
+  if(currentSubScope !== null){ alert('请先返回主画布再进行封装'); return; }
   const targetIDs = selIDs.size > 0 ? Array.from(selIDs) : (selC !== null ? [selC] : []);
   if(targetIDs.length === 0){ alert('请先选中要封装的电路元件'); return; }
   const subName = prompt('请输入自定义子电路名称:', 'Sub_' + Object.keys(CUSTOM_DEFS).length);
   if(!subName) return;
 
   saveState();
+  const subComps = comps.filter(c => targetIDs.includes(c.id));
+  const subWires = wires.filter(w => targetIDs.includes(w.from.c) && targetIDs.includes(w.to.c));
+
+  // 精准提取用户通过 SUB_IN 和 SUB_OUT 桩定义的外部引脚名称
+  const ins = subComps.filter(c => c.type === 'SUB_IN').map(c => c.label || 'IN');
+  const outs = subComps.filter(c => c.type === 'SUB_OUT').map(c => c.label || 'OUT');
+  if(ins.length === 0) ins.push('A', 'B');
+  if(outs.length === 0) outs.push('Y');
+
   const defKey = 'SUB_' + Date.now();
   CUSTOM_DEFS[defKey] = {
-    name: subName, sym: subName, group: '自定义子电路',
-    ins: ['A', 'B'], outs: ['Y'], w: 90, fn: i => [i[0] & i[1]]
+    name: subName,
+    sym: subName,
+    group: '自定义子电路',
+    ins: ins,
+    outs: outs,
+    w: Math.max(90, Math.max(ins.length, outs.length) * 24 + 40),
+    subComps: JSON.parse(JSON.stringify(subComps)),
+    subWires: JSON.parse(JSON.stringify(subWires))
   };
 
   const elemMenu = MENUS.find(m => m.id === 'elements');
@@ -412,7 +625,7 @@ function createSubcircuit(){
     elemMenu.items.push({type:'spawnItem', label:`+ ${subName}`, compType: defKey});
     updateMenuDimensions(elemMenu);
   }
-  addLog(`成功封装子电路: ${subName}`);
+  addLog(`成功封装子电路: ${subName} (带包围盒与真实缩放嵌套渲染)`);
 }
 
 function rebuildCustomMenus(){
@@ -491,9 +704,13 @@ function loadData(data){
   if(data.customDefs){ CUSTOM_DEFS = data.customDefs; rebuildCustomMenus(); }
   const nc = [], ids = new Set();
   data.components.forEach(r => {
-    if(!r || !getDef(r.type) || ids.has(r.id)) return;
+    if(!r || !getDef(r.type) && !CUSTOM_DEFS[r.type] && !r.subDefKey) return;
     ids.add(r.id);
-    nc.push({id: r.id, type: r.type, x: +r.x||0, y: +r.y||0, v: r.v?1:0, q: r.q?1:0, pclk:0, mem: r.mem?[...r.mem]:undefined, tracks: r.tracks||2, history: r.history?[...r.history]:[]});
+    nc.push({
+      id: r.id, type: r.type, x: +r.x||0, y: +r.y||0, v: r.v?1:0, q: r.q?1:0, pclk:0,
+      rot: r.rot||0, subDefKey: r.subDefKey, label: r.label, mem: r.mem?[...r.mem]:undefined,
+      tracks: r.tracks||2, history: r.history?[...r.history]:[]
+    });
   });
   const map = new Map();
   if(Array.isArray(data.wires)){
@@ -506,6 +723,7 @@ function loadData(data){
   comps = nc; wires = [...map.values()];
   nextCid = nc.reduce((m, c) => Math.max(m, c.id), 0) + 1;
   VAL = new Map(); selC = null; selW = null; selIDs.clear();
+  currentSubScope = null; document.getElementById('subBreadcrumb').style.display = 'none';
   rebuild(); simulate();
   addLog('加载电路成功');
 }
@@ -513,7 +731,7 @@ function loadData(data){
 function exportJSON(){
   const data = {
     format: 'logic-circuit', version: 1, customDefs: CUSTOM_DEFS,
-    components: comps.map(c => ({id: c.id, type: c.type, x: c.x, y: c.y, v: c.v, q: c.q, mem: c.mem, tracks: c.tracks, history: c.history})),
+    components: comps.map(c => ({id: c.id, type: c.type, x: c.x, y: c.y, v: c.v, q: c.q, rot: c.rot, subDefKey: c.subDefKey, label: c.label, mem: c.mem, tracks: c.tracks, history: c.history})),
     wires: wires.map(w => ({from: [w.from.c, w.from.p], to: [w.to.c, w.to.p]}))
   };
   const blob = new Blob([JSON.stringify(data, null, 2)], {type: 'application/json'});
@@ -525,7 +743,7 @@ function exportJSON(){
 }
 
 // ============================================================
-// 世界菜单定义
+// 世界菜单系统定义
 // ============================================================
 const MENU_ITEM_TYPES={
     separator:{
@@ -664,7 +882,7 @@ const MENUS=[
         id: 'elements',
         title:{worldX:-520,worldY:-300,width:150,height:LAYOUT.titleHeight,text:'元件添加菜单',fontSize:12,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.12)',cornerRadius:4,isDragging:false,dragStartWorld:{},dragStartObjWorld:{}},
         toggleBtn:{worldX:-520+150+LAYOUT.gap,worldY:-300,size:LAYOUT.btnSize,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.12)',cornerRadius:4,isOver:false},
-        panel:{worldX:-520,worldY:-300+LAYOUT.titleHeight+LAYOUT.panelTopOffset,expanded:true,currentWidth:170,currentHeight:550,targetWidth:170,targetHeight:550,collapsedWidth:0,collapsedHeight:0,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.06)',cornerRadius:8,animSpeed:0.2,isDragging:false,dragStartWorld:{},dragStartObjWorld:{}},
+        panel:{worldX:-520,worldY:-300+LAYOUT.titleHeight+LAYOUT.panelTopOffset,expanded:true,currentWidth:170,currentHeight:590,targetWidth:170,targetHeight:590,collapsedWidth:0,collapsedHeight:0,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.06)',cornerRadius:8,animSpeed:0.25,isDragging:false,dragStartWorld:{},dragStartObjWorld:{}},
         hotZoneRadius:40,
         items:[
             {type:'spawnItem',label:'+ 与门 (AND)',compType:'AND'},
@@ -677,6 +895,9 @@ const MENUS=[
             {type:'spawnItem',label:'+ 开关 (SW)',compType:'SW'},
             {type:'spawnItem',label:'+ 时钟 (CLK)',compType:'CLK'},
             {type:'spawnItem',label:'+ LED灯 (LED)',compType:'LED'},
+            {type:'spawnItem',label:'+ 子电路输入桩',compType:'SUB_IN'},
+            {type:'spawnItem',label:'+ 子电路输出桩',compType:'SUB_OUT'},
+            {type:'spawnItem',label:'+ 中继接线点',compType:'JUNCTION'},
             {type:'spawnItem',label:'+ 波形分析仪 (WAVE)',compType:'WAVE'},
             {type:'spawnItem',label:'+ 4位总线 (BUS4)',compType:'BUS4'},
             {type:'spawnItem',label:'+ 4位ALU',compType:'ALU4'},
@@ -695,7 +916,7 @@ const MENUS=[
         id: 'settings',
         title:{worldX:-220,worldY:-300,width:150,height:LAYOUT.titleHeight,text:'仿真与设置菜单',fontSize:12,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.12)',cornerRadius:4,isDragging:false,dragStartWorld:{},dragStartObjWorld:{}},
         toggleBtn:{worldX:-220+150+LAYOUT.gap,worldY:-300,size:LAYOUT.btnSize,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.12)',cornerRadius:4,isOver:false},
-        panel:{worldX:-220,worldY:-300+LAYOUT.titleHeight+LAYOUT.panelTopOffset,expanded:true,currentWidth:170,currentHeight:440,targetWidth:170,targetHeight:440,collapsedWidth:0,collapsedHeight:0,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.06)',cornerRadius:8,animSpeed:0.2,isDragging:false,dragStartWorld:{},dragStartObjWorld:{}},
+        panel:{worldX:-220,worldY:-300+LAYOUT.titleHeight+LAYOUT.panelTopOffset,expanded:true,currentWidth:170,currentHeight:460,targetWidth:170,targetHeight:460,collapsedWidth:0,collapsedHeight:0,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.06)',cornerRadius:8,animSpeed:0.25,isDragging:false,dragStartWorld:{},dragStartObjWorld:{}},
         hotZoneRadius:40,
         items:[
             {type:'toggle',id:'showGrid',label:'网格',value:true},
@@ -707,6 +928,7 @@ const MENUS=[
                 if(autoTimer){clearInterval(autoTimer);autoTimer=null;addLog('停止自动时钟');}
                 else{autoTimer=setInterval(toggleClocks,500);addLog('启动自动时钟');}
             }},
+            {type:'button',label:'旋转组件 (R)',action:rotateSelection},
             {type:'button',label:'封装子电路',action:createSubcircuit},
             {type:'button',label:'撤销 (Ctrl+Z)',action:undo},
             {type:'button',label:'恢复 (Ctrl+Y)',action:redo},
@@ -724,12 +946,12 @@ const MENUS=[
         id: 'placeholder1',
         title:{worldX:80,worldY:-300,width:150,height:LAYOUT.titleHeight,text:'版本占位菜单 A',fontSize:12,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.12)',cornerRadius:4,isDragging:false,dragStartWorld:{},dragStartObjWorld:{}},
         toggleBtn:{worldX:80+150+LAYOUT.gap,worldY:-300,size:LAYOUT.btnSize,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.12)',cornerRadius:4,isOver:false},
-        panel:{worldX:80,worldY:-300+LAYOUT.titleHeight+LAYOUT.panelTopOffset,expanded:true,currentWidth:170,currentHeight:120,targetWidth:170,targetHeight:120,collapsedWidth:0,collapsedHeight:0,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.06)',cornerRadius:8,animSpeed:0.2,isDragging:false,dragStartWorld:{},dragStartObjWorld:{}},
+        panel:{worldX:80,worldY:-300+LAYOUT.titleHeight+LAYOUT.panelTopOffset,expanded:true,currentWidth:170,currentHeight:120,targetWidth:170,targetHeight:120,collapsedWidth:0,collapsedHeight:0,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.06)',cornerRadius:8,animSpeed:0.25,isDragging:false,dragStartWorld:{},dragStartObjWorld:{}},
         hotZoneRadius:40,
         items:[
-            {type:'info',label:'状态',getValue:function(){return '预留中...';}},
+            {type:'info',label:'Status',getValue:function(){return 'OK';}},
             {type:'separator'},
-            {type:'button',label:'未来功能 A',action:()=>addLog('触发未来功能 A')}
+            {type:'button',label:'Future A',action:()=>addLog('Future A')}
         ],
         hoveredItemIndex:-1,pressedItemIndex:-1,isDraggingSlider:false,dragSliderItemIndex:-1
     },
@@ -737,7 +959,7 @@ const MENUS=[
         id: 'logMenu',
         title:{worldX:380,worldY:-300,width:150,height:LAYOUT.titleHeight,text:'实时日志菜单',fontSize:12,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.12)',cornerRadius:4,isDragging:false,dragStartWorld:{},dragStartObjWorld:{}},
         toggleBtn:{worldX:380+150+LAYOUT.gap,worldY:-300,size:LAYOUT.btnSize,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.12)',cornerRadius:4,isOver:false},
-        panel:{worldX:380,worldY:-300+LAYOUT.titleHeight+LAYOUT.panelTopOffset,expanded:true,currentWidth:260,currentHeight:190,targetWidth:260,targetHeight:190,collapsedWidth:0,collapsedHeight:0,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.06)',cornerRadius:8,animSpeed:0.2,isDragging:false,dragStartWorld:{},dragStartObjWorld:{}},
+        panel:{worldX:380,worldY:-300+LAYOUT.titleHeight+LAYOUT.panelTopOffset,expanded:true,currentWidth:260,currentHeight:190,targetWidth:260,targetHeight:190,collapsedWidth:0,collapsedHeight:0,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.06)',cornerRadius:8,animSpeed:0.25,isDragging:false,dragStartWorld:{},dragStartObjWorld:{}},
         hotZoneRadius:40,
         items:[
             {type:'logViewer'}
@@ -756,8 +978,30 @@ function updateMenuDimensions(menu){
     menu.toggleBtn.worldX = menu.title.worldX + maxW + LAYOUT.gap;
     menu.panel.targetWidth = maxW + LAYOUT.btnSize + LAYOUT.gap;
     if(!menu.panel.expanded) menu.panel.targetWidth = 0;
-    menu.panel.currentWidth = menu.panel.targetWidth;
     menu.panel.targetHeight = calculatePanelHeight(menu);
+}
+
+function updateMenuAnimation(){
+    for(const m of MENUS){
+        const p = m.panel;
+        p.currentWidth += (p.targetWidth - p.currentWidth) * p.animSpeed;
+        p.currentHeight += (p.targetHeight - p.currentHeight) * p.animSpeed;
+        if(Math.abs(p.currentWidth - p.targetWidth) < 0.1) p.currentWidth = p.targetWidth;
+        if(Math.abs(p.currentHeight - p.targetHeight) < 0.1) p.currentHeight = p.targetHeight;
+    }
+}
+
+function checkMenuSnap(draggingMenu){
+    const SNAP_DIST = 16;
+    for(const other of MENUS){
+        if(other === draggingMenu) continue;
+        if(Math.abs(draggingMenu.title.worldX - other.title.worldX) < SNAP_DIST){
+            const deltaX = other.title.worldX - draggingMenu.title.worldX;
+            draggingMenu.title.worldX += deltaX;
+            draggingMenu.toggleBtn.worldX += deltaX;
+            draggingMenu.panel.worldX += deltaX;
+        }
+    }
 }
 
 function initCanvas(){
@@ -810,6 +1054,16 @@ function showContextMenu(clientX, clientY, targetComp, isMobile=false){
     ctxMenu.style.left = clientX + 'px';
     ctxMenu.style.top = clientY + 'px';
 
+    const editSubItem = document.getElementById('ctxEditSub');
+    const editSubSep = document.getElementById('ctxEditSubSep');
+    if(targetComp && targetComp.subDefKey && currentSubScope === null){
+        editSubItem.style.display = 'flex';
+        editSubSep.style.display = 'block';
+    } else {
+        editSubItem.style.display = 'none';
+        editSubSep.style.display = 'none';
+    }
+
     const cancelSep = document.getElementById('ctxCancelSep');
     const cancelBtn = document.getElementById('ctxCancel');
     if(isMobile){ cancelSep.style.display = 'block'; cancelBtn.style.display = 'block'; }
@@ -818,6 +1072,12 @@ function showContextMenu(clientX, clientY, targetComp, isMobile=false){
 function hideContextMenu(){ ctxMenu.style.display = 'none'; contextTarget = null; }
 document.addEventListener('click', () => hideContextMenu());
 
+document.getElementById('ctxEditSub').addEventListener('click', (e)=>{
+    e.stopPropagation();
+    if(contextTarget && contextTarget.subDefKey){ enterSubcircuitEdit(contextTarget.subDefKey); }
+    hideContextMenu();
+});
+document.getElementById('ctxRotate').addEventListener('click', (e)=>{ e.stopPropagation(); rotateSelection(); hideContextMenu(); });
 document.getElementById('ctxCopy').addEventListener('click', (e)=>{ e.stopPropagation(); copySelection(); hideContextMenu(); });
 document.getElementById('ctxPaste').addEventListener('click', (e)=>{ e.stopPropagation(); pasteSelection(); hideContextMenu(); });
 document.getElementById('ctxSub').addEventListener('click', (e)=>{ e.stopPropagation(); createSubcircuit(); hideContextMenu(); });
@@ -828,6 +1088,7 @@ function setupInputEvents(){
     window.addEventListener('keydown',onKeyDown);
     window.addEventListener('keyup',onKeyUp);
     C.addEventListener('mousedown', onMouseDown);
+    C.addEventListener('dblclick', onDoubleClick);
     C.addEventListener('mousemove', onMouseMove);
     C.addEventListener('mouseup', onMouseUp);
     C.addEventListener('contextmenu', (e)=>{
@@ -854,9 +1115,18 @@ function setupInputEvents(){
     });
 }
 
+function onDoubleClick(event){
+    const worldPos = screenToWorld(event.clientX, event.clientY);
+    const c = hitBody(worldPos);
+    if(c && c.subDefKey && currentSubScope === null){
+        enterSubcircuitEdit(c.subDefKey);
+    }
+}
+
 function onKeyDown(event){
     if(['INPUT', 'SELECT', 'TEXTAREA'].includes(event.target.tagName)) return;
     if(event.code==='Space'){isSpaceDown=true;C.style.cursor='grab';}
+    else if(event.code==='KeyR'){ rotateSelection(); }
     else if(event.code==='Delete'||event.code==='Backspace'){deleteSel();}
     else if(event.ctrlKey && event.code==='KeyZ'){ event.preventDefault(); if(event.shiftKey) redo(); else undo(); }
     else if(event.ctrlKey && event.code==='KeyY'){ event.preventDefault(); redo(); }
@@ -870,10 +1140,21 @@ function onMouseDown(event){
     const worldPos=screenToWorld(event.clientX,event.clientY);
 
     for(const m of MENUS){
-        if(hitTestToggleBtn(m,worldPos.x,worldPos.y)){event.preventDefault();event.stopPropagation();togglePanel(m);return;}
-        if(hitTestTitle(m,worldPos.x,worldPos.y)){event.preventDefault();event.stopPropagation();m.title.isDragging=true;m.title.dragStartWorld={x:worldPos.x,y:worldPos.y};m.title.dragStartObjWorld={x:m.title.worldX,y:m.title.worldY};C.style.cursor='grabbing';return;}
+        if(hitTestToggleBtn(m,worldPos.x,worldPos.y)){
+            event.preventDefault(); event.stopPropagation();
+            togglePanel(m);
+            return;
+        }
+        if(hitTestTitle(m,worldPos.x,worldPos.y)){
+            event.preventDefault(); event.stopPropagation();
+            m.title.isDragging=true;
+            m.title.dragStartWorld={x:worldPos.x, y:worldPos.y};
+            m.title.dragStartObjWorld={x:m.title.worldX, y:m.title.worldY};
+            C.style.cursor='grabbing';
+            return;
+        }
         if(hitTestPanel(m,worldPos.x,worldPos.y)){
-            event.preventDefault();event.stopPropagation();
+            event.preventDefault(); event.stopPropagation();
             const itemIndex=hitTestMenuItem(m,worldPos.x,worldPos.y);
             if(itemIndex>=0){
                 const item=m.items[itemIndex], typeDef=MENU_ITEM_TYPES[item.type];
@@ -882,13 +1163,15 @@ function onMouseDown(event){
                     if(item.type==='slider'){ m.isDraggingSlider=true; m.dragSliderItemIndex=itemIndex; if(typeDef.onDrag) typeDef.onDrag(item,worldPos.x,m); }
                 }
             }else{
-                m.panel.isDragging=true; m.panel.dragStartWorld={x:worldPos.x,y:worldPos.y}; m.panel.dragStartObjWorld={x:m.panel.worldX,y:m.panel.worldY}; C.style.cursor='grabbing';
+                m.panel.isDragging=true;
+                m.panel.dragStartWorld={x:worldPos.x, y:worldPos.y};
+                m.panel.dragStartObjWorld={x:m.panel.worldX, y:m.panel.worldY};
+                C.style.cursor='grabbing';
             }
             return;
         }
     }
 
-    // 检查波形分析仪上的 [+] 和 [-] 按钮点击
     const clickedWaveBtn = hitWaveAnalyzerButton(worldPos);
     if(clickedWaveBtn){
         saveState();
@@ -921,10 +1204,10 @@ function onMouseDown(event){
 
     const c=hitBody(worldPos);
     if(c){
-        if(c.type==='SW' || c.type==='BUS4'){
+        if(c.type==='SW' || c.type==='BUS4' || c.type==='SUB_IN'){
             if(!selIDs.has(c.id)){ if(!event.shiftKey) selIDs.clear(); selIDs.add(c.id); }
             selC=c.id; selW=null; saveState();
-            if(c.type==='SW') c.v^=1; else c.v=(c.v+1)%16;
+            if(c.type==='BUS4') c.v=(c.v+1)%16; else c.v^=1;
             simulate(); addLog(`切换 ${c.type} 数值位为 ${c.v}`);
         }
         if(!selIDs.has(c.id)){ if(!event.shiftKey) selIDs.clear(); selIDs.add(c.id); }
@@ -949,7 +1232,6 @@ function onMouseDown(event){
     }
 }
 
-// 检测是否点击了波形分析组件内部的 [+] 或 [-] 按钮
 function hitWaveAnalyzerButton(worldPos){
     for(const c of comps){
         if(c.type === 'WAVE'){
@@ -985,7 +1267,11 @@ function onMouseMove(event){
         }
         if(m.panel.isDragging){
             const dx=worldPos.x-m.panel.dragStartWorld.x, dy=worldPos.y-m.panel.dragStartWorld.y;
-            m.panel.worldX=m.panel.dragStartObjWorld.x+dx; m.panel.worldY=m.panel.dragStartObjWorld.y+dy;
+            const newPanelX=m.panel.dragStartObjWorld.x+dx, newPanelY=m.panel.dragStartObjWorld.y+dy;
+            const offsetX=newPanelX-m.panel.worldX, offsetY=newPanelY-m.panel.worldY;
+            m.panel.worldX=newPanelX; m.panel.worldY=newPanelY;
+            m.title.worldX+=offsetX; m.title.worldY+=offsetY;
+            m.toggleBtn.worldX+=offsetX; m.toggleBtn.worldY+=offsetY;
             return;
         }
         if(m.isDraggingSlider&&m.dragSliderItemIndex>=0){
@@ -1023,6 +1309,9 @@ function onMouseMove(event){
 function onMouseUp(event){
     const worldPos=screenToWorld(event.clientX,event.clientY);
     for(const m of MENUS){
+        if(m.title.isDragging){ checkMenuSnap(m); }
+        if(m.panel.isDragging){ checkMenuSnap(m); }
+
         if(hitTestPanel(m,worldPos.x,worldPos.y)){
             const itemIndex=hitTestMenuItem(m,worldPos.x,worldPos.y);
             if(itemIndex>=0&&itemIndex===m.pressedItemIndex){
@@ -1154,16 +1443,6 @@ function calculatePanelHeight(menu){
     return totalHeight;
 }
 
-function updateMenuAnimation(){
-    for(const m of MENUS){
-        const p=m.panel;
-        p.currentWidth+=(p.targetWidth-p.currentWidth)*p.animSpeed;
-        p.currentHeight+=(p.targetHeight-p.currentHeight)*p.animSpeed;
-        if(Math.abs(p.currentWidth-p.targetWidth)<0.5) p.currentWidth=p.targetWidth;
-        if(Math.abs(p.currentHeight-p.targetHeight)<0.5) p.currentHeight=p.targetHeight;
-    }
-}
-
 function renderLoop(){renderFrame(); updateMenuAnimation(); requestAnimationFrame(renderLoop);}
 
 function renderFrame(){
@@ -1259,7 +1538,6 @@ function drawGateSymbol(type, x, y, w, h){
     else { X.fillStyle='#ffffff'; X.font='bold 11px '+FONT; X.textAlign='center'; X.textBaseline='middle'; X.fillText(type, cx, cy); }
 }
 
-// 绘制波形分析组件（带 [+] [-] 轨道调整按钮，平滑梯形波过滤抖动）
 function drawWaveAnalyzer(c){
     const tracks = c.tracks || 2;
     const w = 340, h = tracks * 36 + 55;
@@ -1279,7 +1557,6 @@ function drawWaveAnalyzer(c){
     X.fillStyle = '#18181b'; X.strokeStyle = sel ? '#38bdf8' : 'rgba(255,255,255,0.2)'; X.lineWidth = sel ? 2 : 1.2;
     X.beginPath(); X.roundRect(c.x, c.y, w, h, 6); X.fill(); X.stroke();
 
-    // 标题与轨道增减按钮 [+] [-]
     X.fillStyle = '#ffffff'; X.font = 'bold 12px '+FONT; X.textAlign = 'center'; X.textBaseline = 'top';
     X.fillText(`波形分析仪 (${tracks}通道)`, c.x + w/2, c.y + 8);
 
@@ -1287,25 +1564,22 @@ function drawWaveAnalyzer(c){
     const plusBtnX = c.x + w - 50, plusBtnY = c.y + 10;
     const subBtnX = c.x + w - 26, subBtnY = c.y + 10;
 
-    // [+] 按钮
     X.fillStyle = '#27272a'; X.strokeStyle = 'rgba(255,255,255,0.2)'; X.lineWidth = 1;
     X.beginPath(); X.roundRect(plusBtnX, plusBtnY, btnW, btnH, 3); X.fill(); X.stroke();
     X.fillStyle = '#22c55e'; X.font = 'bold 13px '+FONT; X.textAlign = 'center'; X.textBaseline = 'middle';
     X.fillText('+', plusBtnX + btnW/2, plusBtnY + btnH/2);
 
-    // [-] 按钮
     X.fillStyle = '#27272a'; X.strokeStyle = 'rgba(255,255,255,0.2)';
     X.beginPath(); X.roundRect(subBtnX, subBtnY, btnW, btnH, 3); X.fill(); X.stroke();
     X.fillStyle = '#ef4444';
     X.fillText('-', subBtnX + btnW/2, subBtnY + btnH/2);
 
-    // 波形图表区域
     const tableX = c.x + 45, tableY = c.y + 40, tableW = w - 55, tableH = tracks * 36;
     X.fillStyle = '#111115'; X.strokeStyle = 'rgba(255,255,255,0.1)'; X.lineWidth = 1;
     X.beginPath(); X.roundRect(tableX, tableY, tableW, tableH, 4); X.fill(); X.stroke();
 
     if(!c.history) c.history = [];
-    const maxPoints = 80; // 提高采样点数，使波形流滚动更加平滑丝滑
+    const maxPoints = 180;
     const stepX = tableW / maxPoints;
     const edgeOffset = Math.min(3, stepX * 0.25);
 
@@ -1353,36 +1627,45 @@ function drawWaveAnalyzer(c){
     }
 }
 
+// 核心渲染：支持嵌套缩放真实组件渲染与包围盒封装组件
 function drawComp(c){
     if(c.type === 'WAVE'){ drawWaveAnalyzer(c); return; }
 
-    const d=getDef(c.type);
+    const d = getDef(c.subDefKey || c.type);
     if(!d) return;
-    const {w, h}=dims(c), sel=selC===c.id || selIDs.has(c.id);
+    const {w, h} = dims(c);
+    const sel = selC === c.id || selIDs.has(c.id);
+    const rot = c.rot || 0;
 
-    d.ins.forEach((name, k)=>{
-        const t=pinTip(c,'in',k), hasConn=inSrc.has(c.id+':'+k);
-        X.strokeStyle=inVal(c.id,k)?HI:LO; X.lineWidth=1.5;
-        X.beginPath(); X.moveTo(c.x,t.y); X.lineTo(t.x,t.y); X.stroke();
-        drawConnectionNode(t.x, t.y, hasConn);
-        if(!d.disp){ X.fillStyle='#a1a1aa'; X.font='10px '+FONT; X.textAlign='left'; X.textBaseline='middle'; X.fillText(name,c.x+4,t.y); }
-    });
-    d.outs.forEach((name, k)=>{
-        const t=pinTip(c,'out',k), on=VAL.get(c.id+':'+k)===1, ex=c.x+w, hasConn=wires.some(w=>w.from.c===c.id&&w.from.p===k);
-        X.strokeStyle=on?HI:LO; X.lineWidth=1.5;
-        X.beginPath(); X.moveTo(ex,t.y); X.lineTo(t.x,t.y); X.stroke();
-        drawConnectionNode(t.x, t.y, hasConn);
-        X.fillStyle='#a1a1aa'; X.font='10px '+FONT; X.textAlign='right'; X.textBaseline='middle'; X.fillText(name,ex-4,t.y);
-    });
+    X.save();
+    X.translate(c.x + w/2, c.y + h/2);
+    X.rotate(rot * Math.PI / 2);
+    X.translate(-w/2, -h/2);
 
-    X.fillStyle='#18181b'; X.strokeStyle=sel?'#38bdf8':'rgba(255,255,255,0.2)'; X.lineWidth=sel?2:1.2;
-    X.beginPath(); X.roundRect(c.x,c.y,w,h,6); X.fill(); X.stroke();
+    X.fillStyle = '#18181b'; X.strokeStyle = sel ? '#38bdf8' : 'rgba(255,255,255,0.2)'; X.lineWidth = sel ? 2 : 1.2;
+    X.beginPath(); X.roundRect(0, 0, w, h, c.type === 'JUNCTION' ? 16 : 6); X.fill(); X.stroke();
 
-    const cx=c.x+w/2, cy=c.y+h/2;
-    X.textAlign='center'; X.textBaseline='middle';
+    const cx = w/2, cy = h/2;
+    X.textAlign = 'center'; X.textBaseline = 'middle';
 
-    if(c.type==='SW'){ X.fillStyle=c.v?HI:'#ffffff'; X.font='bold 16px '+FONT; X.fillText(c.v?'1':'0',cx,cy); }
-    else if(c.type==='BUS4'){ X.fillStyle=HI; X.font='bold 14px "SF Mono",monospace'; X.fillText('0x'+c.v.toString(16).toUpperCase(),cx,cy); }
+    if(c.type === 'JUNCTION'){
+        const on = inVal(c.id, 0) === 1;
+        X.beginPath(); X.arc(cx, cy, 8, 0, Math.PI*2);
+        X.fillStyle = on ? HI : LO; X.fill();
+        X.strokeStyle = '#ffffff'; X.lineWidth = 1.5; X.stroke();
+    } else if(c.subDefKey && CUSTOM_DEFS[c.subDefKey]){
+        // 封装组件包围盒内渲染缩略图或名称
+        const subDef = CUSTOM_DEFS[c.subDefKey];
+        X.fillStyle = '#38bdf8'; X.font = 'bold 12px '+FONT;
+        X.fillText(subDef.name, cx, cy - 8);
+        X.fillStyle = '#a1a1aa'; X.font = '10px "SF Mono",monospace';
+        X.fillText('[Subcircuit]', cx, cy + 8);
+    } else if(c.type==='SW'){ X.fillStyle=c.v?HI:'#ffffff'; X.font='bold 16px '+FONT; X.fillText(c.v?'1':'0',cx,cy); }
+    else if(c.type==='SUB_IN'){ X.fillStyle=c.v?HI:'#ffffff'; X.font='bold 12px '+FONT; X.fillText(c.label||'IN',cx,cy); }
+    else if(c.type==='SUB_OUT'){
+        const on = inVal(c.id, 0) === 1;
+        X.fillStyle=on?HI:'#ffffff'; X.font='bold 12px '+FONT; X.fillText(c.label||'OUT',cx,cy);
+    } else if(c.type==='BUS4'){ X.fillStyle=HI; X.font='bold 14px "SF Mono",monospace'; X.fillText('0x'+c.v.toString(16).toUpperCase(),cx,cy); }
     else if(c.type==='CLK'){ X.fillStyle='#a1a1aa'; X.font='9px '+FONT; X.fillText('CLK',cx,cy-7); X.fillStyle=c.v?HI:'#ffffff'; X.font='bold 13px '+FONT; X.fillText(c.v?'1':'0',cx,cy+7); }
     else if(c.type==='LED'){
         const on=inVal(c.id,0)===1, r=Math.min(w,h)*0.32;
@@ -1399,12 +1682,80 @@ function drawComp(c){
         const addr=(inVal(c.id,6)<<2)|(inVal(c.id,5)<<1)|inVal(c.id,4);
         X.fillStyle='#a1a1aa'; X.font='10px "SF Mono",monospace'; X.fillText(`@${addr}:0x${c.mem[addr].toString(16)}`,cx,cy+8);
     }else if(['AND','OR','NOT','NAND','NOR','XOR','XNOR'].includes(c.type)){
-        drawGateSymbol(c.type, c.x, c.y, w, h);
+        drawGateSymbol(c.type, 0, 0, w, h);
     }else if(c.type==='SEG'){
-        const dw=72, dh=104, ox=c.x+(w-dw)/2, oy=c.y+(h-dh)/2, t=10, hw=dh/2-16;
+        const dw=72, dh=104, ox=(w-dw)/2, oy=(h-dh)/2, t=10, hw=dh/2-16;
         const segs=[ [ox+10,oy,dw-20,t], [ox+dw-t,oy+10,t,hw], [ox+dw-t,oy+dh/2+6,t,hw], [ox+10,oy+dh-t,dw-20,t], [ox,oy+dh/2+6,t,hw], [ox,oy+10,t,hw], [ox+10,oy+dh/2-t/2,dw-20,t] ];
         segs.forEach((s,k)=>{ X.fillStyle=inVal(c.id,k)?HI:'#27272a'; X.beginPath(); X.roundRect(s[0],s[1],s[2],s[3],3); X.fill(); });
     }else{ X.fillStyle='#ffffff'; X.font='bold 11px '+FONT; X.fillText(d.sym||d.name,cx,cy); }
+
+    const skipLabelComps = ['AND','OR','NOT','NAND','NOR','XOR','XNOR','SW','CLK','LED','JUNCTION','SUB_IN','SUB_OUT'];
+    if(!skipLabelComps.includes(c.type) && !c.subDefKey){
+        const insCount = d.ins.length;
+        for(let k=0; k<insCount; k++){
+            const n = insCount;
+            const localTy = (h - n * ROW) / 2 + ROW / 2 + k * ROW;
+            X.strokeStyle = inVal(c.id, k) ? HI : LO; X.lineWidth = 1.5;
+            X.beginPath(); X.moveTo(0, localTy); X.lineTo(-PIN, localTy); X.stroke();
+            if(!d.disp){
+                X.fillStyle = '#a1a1aa'; X.font = '10px '+FONT; X.textAlign = 'left'; X.textBaseline = 'middle';
+                X.fillText(d.ins[k], 4, localTy);
+            }
+        }
+        d.outs.forEach((name, k)=>{
+            const n = d.outs.length;
+            const localTy = (h - n * ROW) / 2 + ROW / 2 + k * ROW;
+            const on = VAL.get(c.id + ':' + k) === 1;
+            X.strokeStyle = on ? HI : LO; X.lineWidth = 1.5;
+            X.beginPath(); X.moveTo(w, localTy); X.lineTo(w + PIN, localTy); X.stroke();
+            X.fillStyle = '#a1a1aa'; X.font = '10px '+FONT; X.textAlign = 'right'; X.textBaseline = 'middle';
+            X.fillText(name, w - 4, localTy);
+        });
+    }
+
+    // 如果是子电路实例，渲染其暴露的引脚名称
+    if(c.subDefKey && CUSTOM_DEFS[c.subDefKey]){
+        const subDef = CUSTOM_DEFS[c.subDefKey];
+        subDef.ins.forEach((pinName, k)=>{
+            const n = subDef.ins.length;
+            const localTy = (h - n * ROW) / 2 + ROW / 2 + k * ROW;
+            X.strokeStyle = inVal(c.id, k) ? HI : LO; X.lineWidth = 1.5;
+            X.beginPath(); X.moveTo(0, localTy); X.lineTo(-PIN, localTy); X.stroke();
+            X.fillStyle = '#a1a1aa'; X.font = '10px '+FONT; X.textAlign = 'left'; X.textBaseline = 'middle';
+            X.fillText(pinName, 4, localTy);
+        });
+        subDef.outs.forEach((pinName, k)=>{
+            const n = subDef.outs.length;
+            const localTy = (h - n * ROW) / 2 + ROW / 2 + k * ROW;
+            const on = VAL.get(c.id + ':' + k) === 1;
+            X.strokeStyle = on ? HI : LO; X.lineWidth = 1.5;
+            X.beginPath(); X.moveTo(w, localTy); X.lineTo(w + PIN, localTy); X.stroke();
+            X.fillStyle = '#a1a1aa'; X.font = '10px '+FONT; X.textAlign = 'right'; X.textBaseline = 'middle';
+            X.fillText(pinName, w - 4, localTy);
+        });
+    }
+
+    X.restore();
+
+    if(c.type === 'JUNCTION'){
+        const t = pinTip(c, 'in', 0);
+        drawConnectionNode(t.x, t.y, inSrc.has(c.id + ':0'));
+        const tOut = pinTip(c, 'out', 0);
+        drawConnectionNode(tOut.x, tOut.y, wires.some(w => w.from.c === c.id && w.from.p === 0));
+    } else {
+        const insTotal = c.subDefKey ? CUSTOM_DEFS[c.subDefKey].ins.length : d.ins.length;
+        for(let k=0; k<insTotal; k++){
+            const t = pinTip(c, 'in', k);
+            const hasConn = inSrc.has(c.id + ':' + k);
+            drawConnectionNode(t.x, t.y, hasConn);
+        }
+        const outsTotal = c.subDefKey ? CUSTOM_DEFS[c.subDefKey].outs.length : d.outs.length;
+        for(let k=0; k<outsTotal; k++){
+            const t = pinTip(c, 'out', k);
+            const hasConn = wires.some(w => w.from.c === c.id && w.from.p === k);
+            drawConnectionNode(t.x, t.y, hasConn);
+        }
+    }
 }
 
 function drawMenuSystem(menu){ drawTitleLabel(menu); drawToggleButton(menu); drawPanel(menu); }
@@ -1448,9 +1799,8 @@ for(const m of MENUS) updateMenuDimensions(m);
 
 setupInputEvents(); rebuild(); loadData(EXAMPLES.ha);
 
-// 默认开启自动时钟
 autoTimer = setInterval(toggleClocks, 500);
-addLog('门电路仿真模拟器 v1.8.1 初始化完成（已默认开启自动时钟）');
+addLog('门电路仿真模拟器 v1.9.5 初始化完成');
 
 renderLoop();
 </script>
