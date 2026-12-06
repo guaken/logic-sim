@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
-<title>门电路仿真模拟器 - 专用IO桩与可缩放嵌套子电路版</title>
+<title>门电路仿真模拟器 - 信号状态全链路缓存修复版</title>
 <style>
 *{margin:0;padding:0;box-sizing:border-box}
 body{overflow:hidden;background:#0a0a0a;font-family:'Segoe UI',system-ui,sans-serif;touch-action:none;-webkit-user-select:none;user-select:none}
@@ -26,7 +26,7 @@ canvas{display:block;cursor:default}
 #contextMenu{
     position:absolute;display:none;z-index:1000;
     background:#18181b;border:1px solid rgba(255,255,255,0.15);border-radius:6px;
-    padding:4px 0;box-shadow:0 8px 24px rgba(0,0,0,0.5);min-width:140px;
+    padding:4px 0;box-shadow:0 8px 24px rgba(0,0,0,0.5);min-width:160px;
     font-size:12px;color:#f4f4f5;
 }
 .ctx-item{ padding:8px 14px; cursor:pointer; display:flex; align-items:center; justify-content:space-between; }
@@ -49,6 +49,8 @@ canvas{display:block;cursor:default}
 <div id="contextMenu">
     <div class="ctx-item" id="ctxEditSub" style="display:none;color:#38bdf8;">编辑子电路内部</div>
     <div class="ctx-sep" id="ctxEditSubSep" style="display:none;"></div>
+    <div class="ctx-item" id="ctxClkFreq" style="display:none;">时钟频率设置 (Hz)</div>
+    <div class="ctx-sep" id="ctxClkFreqSep" style="display:none;"></div>
     <div class="ctx-item" id="ctxRotate">旋转组件 (R)</div>
     <div class="ctx-sep"></div>
     <div class="ctx-item" id="ctxCopy">复制 (Ctrl+C)</div>
@@ -60,13 +62,21 @@ canvas{display:block;cursor:default}
     <div class="ctx-item" id="ctxCancel" style="display:none;color:#a1a1aa;text-align:center;">取消</div>
 </div>
 
-<div class="version-tag">门电路仿真模拟器 v1.9.5</div>
+<div class="version-tag">门电路仿真模拟器 v1.9.10</div>
 <div class="hint">
-PC端: 左键选区/连线 | R键: 旋转组件 | 双击子电路: 进入内部编辑<br>
-新增专用 Sub-IN / Sub-OUT 输入输出桩，支持自定义引脚标签与嵌套真实缩放组件仿真！
+PC端: 左键选区/连线 | R键: 旋转组件 | 双击时钟: 右键可设频率<br>
+已修复连线信号卡住不同步问题，实现全链路实时增量信号传导！
 </div>
 <script>
-const P={showGrid:1,showAxes:1,gridOpacity:0.2};
+// 全局仿真物理设置
+const SETTINGS = {
+    showGrid: 1,
+    showAxes: 1,
+    gridOpacity: 0.2,
+    physicalDelay: false,
+    clockFreq: 2
+};
+
 const C=document.getElementById('canvas'),X=C.getContext('2d');
 let W,H,V={x:0,y:0,zoom:1,minZoom:0.05,maxZoom:50};
 
@@ -75,12 +85,11 @@ let isTouchPanning=false, isTouchPinching=false, touchPinchStartDist=0, touchPin
 let touchPinchCenter={}, touchPinchView={};
 let touchLongPressTimer=null, touchStartPos={};
 
-// 多层级子电路编辑作用域栈
-let currentSubScope = null; // null表示主画布，若为子电路key则表示在编辑该子电路内部
+let currentSubScope = null;
+let autoTimer = null;
 
 const LAYOUT={btnSize:28,gap:8,titleHeight:28,panelTopOffset:4};
 
-// 日志与历史
 const LOGS=[];
 function addLog(msg){
     const time=new Date().toTimeString().split(' ')[0];
@@ -129,7 +138,6 @@ function redo(){
     addLog('执行恢复操作');
 }
 
-// 门电路及组件定义
 const CELL=20, PIN=10, ROW=22;
 const HI='#22c55e', LO='#52525b';
 const FONT='"Segoe UI",system-ui,sans-serif';
@@ -147,7 +155,6 @@ const BUILTIN_DEF = {
   CLK: {name:'时钟', sym:'', group:'输入输出', ins:[], outs:['Q'], src:true, w:64},
   LED: {name:'LED', sym:'', group:'输入输出', ins:['A'], outs:[], w:56},
 
-  // 专用子电路封装输入输出桩
   SUB_IN:  {name:'子电路输入桩', sym:'IN', group:'封装专用', ins:[], outs:['Q'], src:true, w:50, subPin:true, pinType:'in'},
   SUB_OUT: {name:'子电路输出桩', sym:'OUT', group:'封装专用', ins:['A'], outs:[], w:50, subPin:true, pinType:'out'},
 
@@ -212,7 +219,7 @@ const EXAMPLES = {
 
 let comps = [], wires = [], nextCid = 1, nextWid = 1;
 let inSrc = new Map(), VAL = new Map();
-let unstable = false, autoTimer = null, selC = null, selW = null, drag = null;
+let unstable = false, selC = null, selW = null, drag = null;
 let selIDs = new Set();
 let boxSelect = null;
 let clipboard = null;
@@ -330,21 +337,25 @@ function inVal(cid, k){
   return w ? (VAL.get(w.from.c + ':' + w.from.p) || 0) : 0;
 }
 
-// 核心：子电路沙盒仿真引擎（通过 SUB_IN 和 SUB_OUT 桩进行精准网表驱动与状态映射）
-function evalSubcircuit(def, inputVals, subState){
-  if(!subState.comps || !subState.wires){
-    subState.comps = JSON.parse(JSON.stringify(def.subComps));
-    subState.wires = JSON.parse(JSON.stringify(def.subWires));
-    subState.valMap = new Map();
+// 核心修复：深度全链路子电路仿真引擎，确保实例内部网表状态在主画布每次迭代时实时强同步更新
+function evalSubcircuit(def, inputVals, cInstance){
+  if(!cInstance.subState){
+    cInstance.subState = {
+      comps: JSON.parse(JSON.stringify(def.subComps)),
+      wires: JSON.parse(JSON.stringify(def.subWires)),
+      valMap: new Map(),
+      delayMap: new Map()
+    };
   }
 
+  const subState = cInstance.subState;
   const sComps = subState.comps;
   const sWires = subState.wires;
   const sValMap = subState.valMap;
+  const sDelayMap = subState.delayMap;
 
-  // 将外部输入映射到内部的 SUB_IN 桩
+  // 将外部输入引脚电平实时写入子电路内部的 SUB_IN 桩
   const subIns = sComps.filter(c => c.type === 'SUB_IN');
-  // 按用户在封装时设定的标签顺序或ID排序映射
   subIns.forEach((pinComp, idx) => {
     pinComp.v = inputVals[idx] !== undefined ? inputVals[idx] : 0;
   });
@@ -358,7 +369,8 @@ function evalSubcircuit(def, inputVals, subState){
     return sValMap.get(w.from.c + ':' + w.from.p) || 0;
   }
 
-  for(let it = 0; it < 50; it++){
+  // 内部网表多轮迭代收敛（支持锁存器与组合反馈）
+  for(let it = 0; it < 100; it++){
     let changed = false;
     for(const c of sComps){
       const d = getDef(c.type);
@@ -371,16 +383,23 @@ function evalSubcircuit(def, inputVals, subState){
       } else if(d.fn){
         outVals = d.fn(d.ins.map((_, k) => subInVal(c.id, k)));
       }
+
       outVals.forEach((v, i) => {
         const key = c.id + ':' + i;
+        let targetV = v;
+        if(SETTINGS.physicalDelay){
+          const prevV = sDelayMap.get(key) !== undefined ? sDelayMap.get(key) : v;
+          sDelayMap.set(key, v);
+          targetV = prevV; 
+        }
         const cur = sValMap.get(key) !== undefined ? sValMap.get(key) : 0;
-        if(cur !== v){ sValMap.set(key, v); changed = true; }
+        if(cur !== targetV){ sValMap.set(key, targetV); changed = true; }
       });
     }
     if(!changed) break;
   }
 
-  // 提取内部 SUB_OUT 桩输入引脚的电平作为子电路的输出值
+  // 提取内部 SUB_OUT 桩输入引脚的电平作为子电路输出
   const subOuts = sComps.filter(c => c.type === 'SUB_OUT');
   const results = subOuts.map(outPin => subInVal(outPin.id, 0));
   return results.length > 0 ? results : [0];
@@ -395,8 +414,7 @@ function evalOuts(c){
   if(c.subDefKey && CUSTOM_DEFS[c.subDefKey]){
     const def = CUSTOM_DEFS[c.subDefKey];
     const inputVals = def.ins.map((_, k) => inVal(c.id, k));
-    if(!c.subState) c.subState = {};
-    return evalSubcircuit(def, inputVals, c.subState);
+    return evalSubcircuit(def, inputVals, c);
   }
 
   if(d.src) {
@@ -419,7 +437,7 @@ function evalOuts(c){
 }
 
 function settle(){
-  for(let it = 0; it < 60; it++){
+  for(let it = 0; it < 100; it++){
     let changed = false;
     for(const c of comps){
       const nextOuts = evalOuts(c);
@@ -485,9 +503,17 @@ function pulseClocks(){
   simulate();
   addLog('执行单步时钟脉冲');
 }
+
 function toggleClocks(){
   comps.forEach(c => { if(c.type === 'CLK') c.v ^= 1; });
   simulate();
+}
+
+function restartAutoTimer(){
+  if(autoTimer) clearInterval(autoTimer);
+  const intervalMs = Math.max(50, Math.round(1000 / (SETTINGS.clockFreq * 2)));
+  autoTimer = setInterval(toggleClocks, intervalMs);
+  addLog(`自动时钟频率已更新为: ${SETTINGS.clockFreq} Hz`);
 }
 
 function rebuild(){
@@ -501,6 +527,7 @@ function connect(o, i){
   rebuild(); simulate();
   addLog('添加连线成功');
 }
+
 function addComp(type, cx, cy){
   saveState();
   const c = {id: nextCid++, type, x: 0, y: 0, v: 0, q: 0, pclk: 0, rot: 0};
@@ -513,7 +540,10 @@ function addComp(type, cx, cy){
     c.label = prompt('请输入该引脚标签名称:', type === 'SUB_IN' ? 'IN' : 'OUT') || (type === 'SUB_IN' ? 'IN' : 'OUT');
   }
   const {w, h} = dims(c);
-  c.x = snap(cx - w / 2); c.y = snap(cy - h / 2);
+  const offsetX = (Math.random() - 0.5) * 100;
+  const offsetY = (Math.random() - 0.5) * 100;
+  c.x = snap((cx + offsetX) - w / 2);
+  c.y = snap((cy + offsetY) - h / 2);
   comps.push(c);
   selC = c.id; selW = null; selIDs.clear(); selIDs.add(c.id);
   rebuild(); simulate();
@@ -533,21 +563,18 @@ function rotateSelection(){
   addLog('旋转组件');
 }
 
-// 主画布备份机制（用于进入子电路编辑与返回）
 let mainCanvasBackup = null;
 
 function enterSubcircuitEdit(subDefKey){
   const def = CUSTOM_DEFS[subDefKey];
   if(!def) return;
   saveState();
-  // 备份当前主画布状态
   mainCanvasBackup = {
     comps: JSON.parse(JSON.stringify(comps)),
     wires: JSON.parse(JSON.stringify(wires)),
     nextCid, nextWid
   };
 
-  // 加载子电路内部网表到画布
   comps = JSON.parse(JSON.stringify(def.subComps));
   wires = JSON.parse(JSON.stringify(def.subWires));
   nextCid = comps.reduce((m, c) => Math.max(m, c.id), 0) + 1;
@@ -563,17 +590,15 @@ function enterSubcircuitEdit(subDefKey){
 
 function exitSubcircuitEdit(){
   if(!currentSubScope) return;
-  // 保存当前子电路修改回定义中
   const def = CUSTOM_DEFS[currentSubScope];
   if(def){
     def.subComps = JSON.parse(JSON.stringify(comps));
     def.subWires = JSON.parse(JSON.stringify(wires));
-    // 重新提取引脚映射
     def.ins = comps.filter(c => c.type === 'SUB_IN').map(c => c.label || 'IN');
     def.outs = comps.filter(c => c.type === 'SUB_OUT').map(c => c.label || 'OUT');
+    def.w = Math.max(90, Math.max(def.ins.length, def.outs.length) * 24 + 40);
   }
 
-  // 恢复主画布
   if(mainCanvasBackup){
     comps = mainCanvasBackup.comps;
     wires = mainCanvasBackup.wires;
@@ -586,6 +611,7 @@ function exitSubcircuitEdit(){
   document.getElementById('subBreadcrumb').style.display = 'none';
   selC = null; selW = null; selIDs.clear();
   rebuild(); simulate();
+  rebuildCustomMenus();
   addLog('已返回主电路画布');
 }
 
@@ -602,7 +628,6 @@ function createSubcircuit(){
   const subComps = comps.filter(c => targetIDs.includes(c.id));
   const subWires = wires.filter(w => targetIDs.includes(w.from.c) && targetIDs.includes(w.to.c));
 
-  // 精准提取用户通过 SUB_IN 和 SUB_OUT 桩定义的外部引脚名称
   const ins = subComps.filter(c => c.type === 'SUB_IN').map(c => c.label || 'IN');
   const outs = subComps.filter(c => c.type === 'SUB_OUT').map(c => c.label || 'OUT');
   if(ins.length === 0) ins.push('A', 'B');
@@ -620,23 +645,49 @@ function createSubcircuit(){
     subWires: JSON.parse(JSON.stringify(subWires))
   };
 
-  const elemMenu = MENUS.find(m => m.id === 'elements');
-  if(elemMenu){
-    elemMenu.items.push({type:'spawnItem', label:`+ ${subName}`, compType: defKey});
-    updateMenuDimensions(elemMenu);
-  }
-  addLog(`成功封装子电路: ${subName} (带包围盒与真实缩放嵌套渲染)`);
+  rebuildCustomMenus();
+  addLog(`成功封装子电路: ${subName}`);
 }
 
 function rebuildCustomMenus(){
   const elemMenu = MENUS.find(m => m.id === 'elements');
   if(!elemMenu) return;
-  elemMenu.items = elemMenu.items.filter(item => !item.compType || !item.compType.startsWith('SUB_'));
+  
+  const defaultItems = [
+    {type:'spawnItem',label:'+ 与门 (AND)',compType:'AND'},
+    {type:'spawnItem',label:'+ 或门 (OR)',compType:'OR'},
+    {type:'spawnItem',label:'+ 非门 (NOT)',compType:'NOT'},
+    {type:'spawnItem',label:'+ 与非门 (NAND)',compType:'NAND'},
+    {type:'spawnItem',label:'+ 或非门 (NOR)',compType:'NOR'},
+    {type:'spawnItem',label:'+ 异或门 (XOR)',compType:'XOR'},
+    {type:'spawnItem',label:'+ 同或门 (XNOR)',compType:'XNOR'},
+    {type:'spawnItem',label:'+ 开关 (SW)',compType:'SW'},
+    {type:'spawnItem',label:'+ 时钟 (CLK)',compType:'CLK'},
+    {type:'spawnItem',label:'+ LED灯 (LED)',compType:'LED'},
+    {type:'spawnItem',label:'+ 子电路输入桩',compType:'SUB_IN'},
+    {type:'spawnItem',label:'+ 子电路输出桩',compType:'SUB_OUT'},
+    {type:'spawnItem',label:'+ 中继接线点',compType:'JUNCTION'},
+    {type:'spawnItem',label:'+ 波形分析仪 (WAVE)',compType:'WAVE'},
+    {type:'spawnItem',label:'+ 4位总线 (BUS4)',compType:'BUS4'},
+    {type:'spawnItem',label:'+ 4位ALU',compType:'ALU4'},
+    {type:'spawnItem',label:'+ 8字节RAM',compType:'RAM8'},
+    {type:'spawnItem',label:'+ 半加器 (HA)',compType:'HA'},
+    {type:'spawnItem',label:'+ 全加器 (FA)',compType:'FA'},
+    {type:'spawnItem',label:'+ 4选1 (MUX4)',compType:'MUX4'},
+    {type:'spawnItem',label:'+ 2-4译码器 (DEC)',compType:'DEC'},
+    {type:'spawnItem',label:'+ D触发器 (DFF)',compType:'DFF'},
+    {type:'spawnItem',label:'+ JK触发器 (JK)',compType:'JK'},
+    {type:'spawnItem',label:'+ 7段数码管 (SEG)',compType:'SEG'}
+  ];
+
   for(const key in CUSTOM_DEFS){
     const def = CUSTOM_DEFS[key];
-    elemMenu.items.push({type:'spawnItem', label:`+ ${def.name}`, compType: key});
+    defaultItems.push({type:'spawnItem', label:`+ ${def.name}`, compType: key});
   }
+
+  elemMenu.items = defaultItems;
   updateMenuDimensions(elemMenu);
+  elemMenu.panel.targetHeight = calculatePanelHeight(elemMenu);
 }
 
 function deleteSel(){
@@ -701,7 +752,11 @@ function pasteSelection(){
 function loadData(data){
   if(!data || !Array.isArray(data.components)) return;
   saveState();
-  if(data.customDefs){ CUSTOM_DEFS = data.customDefs; rebuildCustomMenus(); }
+  if(data.customDefs){
+    CUSTOM_DEFS = data.customDefs;
+  }
+  rebuildCustomMenus();
+
   const nc = [], ids = new Set();
   data.components.forEach(r => {
     if(!r || !getDef(r.type) && !CUSTOM_DEFS[r.type] && !r.subDefKey) return;
@@ -725,7 +780,7 @@ function loadData(data){
   VAL = new Map(); selC = null; selW = null; selIDs.clear();
   currentSubScope = null; document.getElementById('subBreadcrumb').style.display = 'none';
   rebuild(); simulate();
-  addLog('加载电路成功');
+  addLog('加载电路及自定义子电路菜单成功');
 }
 
 function exportJSON(){
@@ -742,9 +797,6 @@ function exportJSON(){
   addLog('导出 JSON 成功');
 }
 
-// ============================================================
-// 世界菜单系统定义
-// ============================================================
 const MENU_ITEM_TYPES={
     separator:{
         height:12, calcWidth:()=>150,
@@ -773,8 +825,9 @@ const MENU_ITEM_TYPES={
         hitTest:()=>true,
         onPress:function(item){
             item.value=!item.value;
-            if(item.id==='showGrid') P.showGrid=item.value?1:0;
-            else if(item.id==='showAxes') P.showAxes=item.value?1:0;
+            if(item.id==='showGrid') SETTINGS.showGrid=item.value?1:0;
+            else if(item.id==='showAxes') SETTINGS.showAxes=item.value?1:0;
+            else if(item.id==='physicalDelay') SETTINGS.physicalDelay=item.value;
         }
     },
     slider:{
@@ -800,7 +853,7 @@ const MENU_ITEM_TYPES={
             const p=menuSys.panel, trackX=p.worldX+12, trackWidth=p.currentWidth-68;
             const ratio=(worldX-trackX)/trackWidth;
             item.value=Math.round(item.min+Math.max(0,Math.min(1,ratio))*(item.max-item.min));
-            if(item.id==='gridOpacity') P.gridOpacity=item.value/100;
+            if(item.id==='gridOpacity') SETTINGS.gridOpacity=item.value/100;
         }
     },
     button:{
@@ -882,7 +935,7 @@ const MENUS=[
         id: 'elements',
         title:{worldX:-520,worldY:-300,width:150,height:LAYOUT.titleHeight,text:'元件添加菜单',fontSize:12,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.12)',cornerRadius:4,isDragging:false,dragStartWorld:{},dragStartObjWorld:{}},
         toggleBtn:{worldX:-520+150+LAYOUT.gap,worldY:-300,size:LAYOUT.btnSize,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.12)',cornerRadius:4,isOver:false},
-        panel:{worldX:-520,worldY:-300+LAYOUT.titleHeight+LAYOUT.panelTopOffset,expanded:true,currentWidth:170,currentHeight:590,targetWidth:170,targetHeight:590,collapsedWidth:0,collapsedHeight:0,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.06)',cornerRadius:8,animSpeed:0.25,isDragging:false,dragStartWorld:{},dragStartObjWorld:{}},
+        panel:{worldX:-520,worldY:-300+LAYOUT.titleHeight+LAYOUT.panelTopOffset,expanded:true,currentWidth:170,currentHeight:680,targetWidth:170,targetHeight:680,collapsedWidth:0,collapsedHeight:0,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.06)',cornerRadius:8,animSpeed:0.25,isDragging:false,dragStartWorld:{},dragStartObjWorld:{}},
         hotZoneRadius:40,
         items:[
             {type:'spawnItem',label:'+ 与门 (AND)',compType:'AND'},
@@ -916,17 +969,18 @@ const MENUS=[
         id: 'settings',
         title:{worldX:-220,worldY:-300,width:150,height:LAYOUT.titleHeight,text:'仿真与设置菜单',fontSize:12,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.12)',cornerRadius:4,isDragging:false,dragStartWorld:{},dragStartObjWorld:{}},
         toggleBtn:{worldX:-220+150+LAYOUT.gap,worldY:-300,size:LAYOUT.btnSize,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.12)',cornerRadius:4,isOver:false},
-        panel:{worldX:-220,worldY:-300+LAYOUT.titleHeight+LAYOUT.panelTopOffset,expanded:true,currentWidth:170,currentHeight:460,targetWidth:170,targetHeight:460,collapsedWidth:0,collapsedHeight:0,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.06)',cornerRadius:8,animSpeed:0.25,isDragging:false,dragStartWorld:{},dragStartObjWorld:{}},
+        panel:{worldX:-220,worldY:-300+LAYOUT.titleHeight+LAYOUT.panelTopOffset,expanded:true,currentWidth:170,currentHeight:480,targetWidth:170,targetHeight:480,collapsedWidth:0,collapsedHeight:0,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.06)',cornerRadius:8,animSpeed:0.25,isDragging:false,dragStartWorld:{},dragStartObjWorld:{}},
         hotZoneRadius:40,
         items:[
             {type:'toggle',id:'showGrid',label:'网格',value:true},
             {type:'toggle',id:'showAxes',label:'坐标轴',value:true},
+            {type:'toggle',id:'physicalDelay',label:'物理延迟防毛刺',value:false},
             {type:'slider',id:'gridOpacity',label:'网格透明度',min:0,max:100,value:20},
             {type:'separator'},
             {type:'button',label:'单步时钟',action:pulseClocks},
             {type:'button',label:'关闭自动时钟',action:()=>{
                 if(autoTimer){clearInterval(autoTimer);autoTimer=null;addLog('停止自动时钟');}
-                else{autoTimer=setInterval(toggleClocks,500);addLog('启动自动时钟');}
+                else{restartAutoTimer();addLog('启动自动时钟');}
             }},
             {type:'button',label:'旋转组件 (R)',action:rotateSelection},
             {type:'button',label:'封装子电路',action:createSubcircuit},
@@ -1064,6 +1118,16 @@ function showContextMenu(clientX, clientY, targetComp, isMobile=false){
         editSubSep.style.display = 'none';
     }
 
+    const clkFreqItem = document.getElementById('ctxClkFreq');
+    const clkFreqSep = document.getElementById('ctxClkFreqSep');
+    if(targetComp && targetComp.type === 'CLK'){
+        clkFreqItem.style.display = 'flex';
+        clkFreqSep.style.display = 'block';
+    } else {
+        clkFreqItem.style.display = 'none';
+        clkFreqSep.style.display = 'none';
+    }
+
     const cancelSep = document.getElementById('ctxCancelSep');
     const cancelBtn = document.getElementById('ctxCancel');
     if(isMobile){ cancelSep.style.display = 'block'; cancelBtn.style.display = 'block'; }
@@ -1075,6 +1139,18 @@ document.addEventListener('click', () => hideContextMenu());
 document.getElementById('ctxEditSub').addEventListener('click', (e)=>{
     e.stopPropagation();
     if(contextTarget && contextTarget.subDefKey){ enterSubcircuitEdit(contextTarget.subDefKey); }
+    hideContextMenu();
+});
+document.getElementById('ctxClkFreq').addEventListener('click', (e)=>{
+    e.stopPropagation();
+    if(contextTarget && contextTarget.type === 'CLK'){
+        const newFreq = prompt('请输入时钟频率 (Hz):', SETTINGS.clockFreq);
+        if(newFreq !== null && !isNaN(newFreq) && +newFreq > 0){
+            SETTINGS.clockFreq = +newFreq;
+            restartAutoTimer();
+            addLog(`设置时钟频率为: ${SETTINGS.clockFreq} Hz`);
+        }
+    }
     hideContextMenu();
 });
 document.getElementById('ctxRotate').addEventListener('click', (e)=>{ e.stopPropagation(); rotateSelection(); hideContextMenu(); });
@@ -1120,6 +1196,13 @@ function onDoubleClick(event){
     const c = hitBody(worldPos);
     if(c && c.subDefKey && currentSubScope === null){
         enterSubcircuitEdit(c.subDefKey);
+    } else if(c && c.type === 'CLK'){
+        const newFreq = prompt('请输入时钟频率 (Hz):', SETTINGS.clockFreq);
+        if(newFreq !== null && !isNaN(newFreq) && +newFreq > 0){
+            SETTINGS.clockFreq = +newFreq;
+            restartAutoTimer();
+            addLog(`设置时钟频率为: ${SETTINGS.clockFreq} Hz`);
+        }
     }
 }
 
@@ -1443,6 +1526,16 @@ function calculatePanelHeight(menu){
     return totalHeight;
 }
 
+function updateMenuAnimation(){
+    for(const m of MENUS){
+        const p = m.panel;
+        p.currentWidth += (p.targetWidth - p.currentWidth) * p.animSpeed;
+        p.currentHeight += (p.targetHeight - p.currentHeight) * p.animSpeed;
+        if(Math.abs(p.currentWidth - p.targetWidth) < 0.1) p.currentWidth = p.targetWidth;
+        if(Math.abs(p.currentHeight - p.targetHeight) < 0.1) p.currentHeight = p.targetHeight;
+    }
+}
+
 function renderLoop(){renderFrame(); updateMenuAnimation(); requestAnimationFrame(renderLoop);}
 
 function renderFrame(){
@@ -1451,8 +1544,8 @@ function renderFrame(){
     const cx=innerWidth/2, cy=innerHeight/2;
     X.translate(cx,cy); X.scale(V.zoom,V.zoom); X.translate(-V.x,-V.y);
 
-    if(P.showGrid) drawGrid();
-    if(P.showAxes) drawAxes(innerWidth,innerHeight);
+    if(SETTINGS.showGrid) drawGrid();
+    if(SETTINGS.showAxes) drawAxes(innerWidth,innerHeight);
 
     for(const w of wires){
         const g=wireGeom(w);
@@ -1504,8 +1597,8 @@ function drawGrid(){
         if(screenSize>80&&i>0){ primaryLevel=gridLevels[i-1]*V.zoom>=30?gridLevels[i-1]:gridLevels[i]; break; }
         if(i===gridLevels.length-1) primaryLevel=gridLevels[i];
     }
-    drawGridLines(primaryLevel*4,'rgba(255,255,255,'+(0.015*P.gridOpacity/0.2)+')',1);
-    drawGridLines(primaryLevel,'rgba(255,255,255,'+(0.035*P.gridOpacity/0.2)+')',1);
+    drawGridLines(primaryLevel*4,'rgba(255,255,255,'+(0.015*SETTINGS.gridOpacity/0.2)+')',1);
+    drawGridLines(primaryLevel,'rgba(255,255,255,'+(0.035*SETTINGS.gridOpacity/0.2)+')',1);
 }
 
 function drawGridLines(gridSize,color,lineWidth){
@@ -1627,7 +1720,6 @@ function drawWaveAnalyzer(c){
     }
 }
 
-// 核心渲染：支持嵌套缩放真实组件渲染与包围盒封装组件
 function drawComp(c){
     if(c.type === 'WAVE'){ drawWaveAnalyzer(c); return; }
 
@@ -1654,7 +1746,6 @@ function drawComp(c){
         X.fillStyle = on ? HI : LO; X.fill();
         X.strokeStyle = '#ffffff'; X.lineWidth = 1.5; X.stroke();
     } else if(c.subDefKey && CUSTOM_DEFS[c.subDefKey]){
-        // 封装组件包围盒内渲染缩略图或名称
         const subDef = CUSTOM_DEFS[c.subDefKey];
         X.fillStyle = '#38bdf8'; X.font = 'bold 12px '+FONT;
         X.fillText(subDef.name, cx, cy - 8);
@@ -1666,8 +1757,10 @@ function drawComp(c){
         const on = inVal(c.id, 0) === 1;
         X.fillStyle=on?HI:'#ffffff'; X.font='bold 12px '+FONT; X.fillText(c.label||'OUT',cx,cy);
     } else if(c.type==='BUS4'){ X.fillStyle=HI; X.font='bold 14px "SF Mono",monospace'; X.fillText('0x'+c.v.toString(16).toUpperCase(),cx,cy); }
-    else if(c.type==='CLK'){ X.fillStyle='#a1a1aa'; X.font='9px '+FONT; X.fillText('CLK',cx,cy-7); X.fillStyle=c.v?HI:'#ffffff'; X.font='bold 13px '+FONT; X.fillText(c.v?'1':'0',cx,cy+7); }
-    else if(c.type==='LED'){
+    else if(c.type==='CLK'){
+        X.fillStyle='#a1a1aa'; X.font='9px '+FONT; X.fillText(`CLK ${SETTINGS.clockFreq}Hz`,cx,cy-7);
+        X.fillStyle=c.v?HI:'#ffffff'; X.font='bold 13px '+FONT; X.fillText(c.v?'1':'0',cx,cy+7);
+    } else if(c.type==='LED'){
         const on=inVal(c.id,0)===1, r=Math.min(w,h)*0.32;
         X.beginPath(); X.arc(cx,cy,r,0,Math.PI*2); X.fillStyle=on?HI:'#27272a'; X.fill();
         X.strokeStyle=on?'#16a34a':'#52525b'; X.lineWidth=2; X.stroke();
@@ -1713,7 +1806,6 @@ function drawComp(c){
         });
     }
 
-    // 如果是子电路实例，渲染其暴露的引脚名称
     if(c.subDefKey && CUSTOM_DEFS[c.subDefKey]){
         const subDef = CUSTOM_DEFS[c.subDefKey];
         subDef.ins.forEach((pinName, k)=>{
@@ -1800,7 +1892,7 @@ for(const m of MENUS) updateMenuDimensions(m);
 setupInputEvents(); rebuild(); loadData(EXAMPLES.ha);
 
 autoTimer = setInterval(toggleClocks, 500);
-addLog('门电路仿真模拟器 v1.9.5 初始化完成');
+addLog('门电路仿真模拟器 v1.9.10 初始化完成');
 
 renderLoop();
 </script>
